@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncIterator
@@ -66,6 +67,33 @@ class AsyncOrchestrator:
         self._c = container
 
     # ------------------------------------------------------------------
+    # Environmental context (weather + air quality)
+    # ------------------------------------------------------------------
+
+    def _environmental_block(self, location: str | None) -> str:
+        """
+        Local conditions for `location`, or "" — never raises, never blocks.
+
+        Returns "" whenever the feature is off, no location is known, the
+        provider is unavailable, or the reading is not clinically noteworthy.
+        A clear, mild day tells the clinician nothing and would only spend
+        prompt budget.
+        """
+        if not location:
+            return ""
+        provider = getattr(self._c, "environmental_provider", None)
+        if provider is None:
+            return ""
+        try:
+            ctx = provider.fetch(location)
+        except Exception:                       # noqa: BLE001 - fail open
+            logger.warning("Environmental lookup raised; continuing without it")
+            return ""
+        if ctx is None or not ctx.is_clinically_relevant:
+            return ""
+        return ctx.to_prompt_block()
+
+    # ------------------------------------------------------------------
     # Public — non-streaming
     # ------------------------------------------------------------------
 
@@ -75,6 +103,7 @@ class AsyncOrchestrator:
         query: str,
         identity: "IdentityContext",
         media: "MediaAttachment | None" = None,
+        location: str | None = None,
     ) -> ChatResult:
         """
         Run one full pipeline turn.
@@ -229,6 +258,10 @@ class AsyncOrchestrator:
         from app.services.demographics import render_demographic_block
 
         demographic_context = render_demographic_block(demo, analysis, query)
+        environmental_block = self._environmental_block(location)
+        followup_questions = self._drop_answered_followups(
+            followup_questions, environmental_block
+        )
 
         with _Stage("llm", timing):
             answer = await self._answer_async(
@@ -243,6 +276,7 @@ class AsyncOrchestrator:
                 media_context=media.context_text if media else "",
                 media=media.parts if media else None,
                 demographic_context=demographic_context,
+                environmental_context=environmental_block,
             )
 
         if followup_questions and answer:
@@ -301,6 +335,7 @@ class AsyncOrchestrator:
         *,
         query: str,
         identity: "IdentityContext",
+        location: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """
         Yield SSE-shaped events as the pipeline progresses.
@@ -449,6 +484,10 @@ class AsyncOrchestrator:
             from app.services.demographics import render_demographic_block
 
             demographic_context = render_demographic_block(demo, analysis, query)
+            environmental_block = self._environmental_block(location)
+            followup_questions = self._drop_answered_followups(
+                followup_questions, environmental_block
+            )
             system_prompt, user_prompt = _compose_answer_prompts(
                 query=query,
                 memory_context=combined_memory,
@@ -458,6 +497,7 @@ class AsyncOrchestrator:
                 query_type=intent_str,
                 risk_level=str((analysis or {}).get("risk_level") or "none"),
                 demographic_context=demographic_context,
+                environmental_context=environmental_block,
             )
 
             llm_t0 = time.monotonic()
@@ -517,6 +557,7 @@ class AsyncOrchestrator:
         *,
         query: str,
         identity: "IdentityContext",
+        location: str | None = None,
     ) -> "AsyncIterator[Block]":
         """
         STAGE-4 answer as a stream of validated UI blocks.
@@ -645,6 +686,7 @@ class AsyncOrchestrator:
             from app.services.demographics import render_demographic_block
 
             demographic_context = render_demographic_block(demo, analysis, query)
+            environmental_block = self._environmental_block(location)
             system_prompt, user_prompt = _compose_answer_prompts(
                 query=query,
                 memory_context=combined_memory,
@@ -661,6 +703,7 @@ class AsyncOrchestrator:
                 consolidate=consolidate,
                 response_mode=response_mode,
                 demographic_context=demographic_context,
+                environmental_context=environmental_block,
                 output_format="blocks",
             )
 
@@ -726,6 +769,7 @@ class AsyncOrchestrator:
         media_context: str = "",
         media: "list | None" = None,
         demographic_context: str = "",
+        environmental_context: str = "",
     ) -> str:
         """
         Non-streaming Gemini answer. Reuses GeminiLLM's prompt assembly but
@@ -745,6 +789,7 @@ class AsyncOrchestrator:
             risk_level=risk_level,
             media_context=media_context,
             demographic_context=demographic_context,
+            environmental_context=environmental_context,
         )
         # Vision-capable model when an image is attached; text model otherwise.
         model = (cfg.VISION_MODEL if media else cfg.ANSWER_MODEL) or DEFAULT_MODEL
@@ -824,6 +869,84 @@ class AsyncOrchestrator:
         raw = analysis.get("followup_questions") or []
         # Hard cap: ≤1 question per turn (project contract).
         return [q for q in raw[:1] if q]
+
+    @staticmethod
+    def _drop_answered_followups(
+        questions: list[str], environmental_block: str
+    ) -> list[str]:
+        """
+        Drop follow-ups asking for AMBIENT conditions we have already measured.
+
+        The analyser proposes follow-ups before retrieval, so it cannot know
+        that local conditions were attached. A Delhi asthma turn cited the
+        smoky haze and PM figures in the answer and then asked the patient
+        "what environmental factors are present in your surroundings?" — which
+        reads as not having looked at our own data.
+
+        Only AMBIENT questions are dropped. Questions about PERSONAL exposure
+        (occupation, smoking, pets, damp indoors, travel, sick contacts) are
+        kept: those are genuinely unknown, and assuming them rather than asking
+        is the failure mode this pipeline is built to avoid.
+        """
+        if not environmental_block or not questions:
+            return questions
+        kept: list[str] = []
+        for q in questions:
+            ambient = bool(_AMBIENT_RE.search(q))
+            personal = bool(_PERSONAL_RE.search(q))
+            if ambient and not personal:
+                logger.info(
+                    "Dropping follow-up already answered by local conditions: %r", q
+                )
+                continue
+            kept.append(q)
+        return kept
+
+
+# Ambient conditions the environmental provider already measures. A follow-up
+# built only from these is asking the patient to read us our own data.
+_AMBIENT_TERMS: tuple[str, ...] = (
+    "air quality", "air pollution", "pollution level", "aqi", "pm2.5", "pm10",
+    "particulate", "smog", "haze", "weather", "humid", "temperature outside",
+    "outdoor temperature", "how cold", "season", "rainfall", "raining",
+    "environmental factors", "environmental conditions", "surroundings",
+)
+
+# Personal exposures we genuinely do NOT know and must keep asking about. A
+# question touching any of these survives even if it also mentions ambient
+# terms — "is there damp or mould at home?" is not answerable from a weather
+# reading.
+_PERSONAL_EXPOSURE_TERMS: tuple[str, ...] = (
+    "work", "job", "occupation", "workplace", "factory", "site",
+    "smoke", "smoking", "cigarette", "beedi", "hookah", "stove", "cooking",
+    "pet", "animal", "mould", "mold", "damp", "home", "house", "indoor",
+    "travel", "travelled", "traveled", "trip", "contact", "sick",
+    "mask", "outdoors", "go outside", "exposure",
+    # cardiac-specific: tobacco form, medication, exertion, altitude travel
+    "smoke", "smoking", "tobacco", "bidi", "beedi", "hookah", "gutkha",
+    "khaini", "zarda", "paan", "chew", "pack-year", "pack year",
+    "medication", "tablet", "dose", "diuretic", "inhaler",
+    "exert", "exercise", "walk", "climb", "stairs",
+    "altitude", "trek", "flight", "flew", "journey", "salt", "alcohol",
+)
+
+
+def _term_matcher(terms: tuple[str, ...]) -> "re.Pattern[str]":
+    """
+    Word-START anchored matcher.
+
+    Plain substring matching is wrong here: "raining" fires inside "training",
+    so "has your exercise training changed?" would look like a question about
+    the weather and be silently dropped. (The sibling derma service caught the
+    same class of bug with "hat" inside "what".) Anchoring the LEFT edge only
+    keeps stems working — "humid" still matches "humidity" — without matching
+    mid-word.
+    """
+    return re.compile("|".join(r"\b" + re.escape(t) for t in terms), re.I)
+
+
+_AMBIENT_RE = _term_matcher(_AMBIENT_TERMS)
+_PERSONAL_RE = _term_matcher(_PERSONAL_EXPOSURE_TERMS)
 
 
 # ---------------------------------------------------------------------------
@@ -944,6 +1067,7 @@ def _compose_answer_prompts(
     output_format: str = "prose",
     consolidate: bool = False,
     response_mode: str = "generative_answer",
+    environmental_context: str = "",
     media_context: str = "",
     demographic_context: str = "",
 ) -> tuple[str, str]:
@@ -977,10 +1101,20 @@ def _compose_answer_prompts(
     # Authoritative current patient facts (from MongoDB) — kept SEPARATE from
     # session/episodic memory and only present when relevant to this query.
     demo_block = f"\n{demographic_context}\n" if demographic_context else ""
+    # Measured local conditions get their OWN section rather than being folded
+    # into clinical memory. Buried in memory the model treats them as "things
+    # the patient told me", and since the patient never mentioned the weather it
+    # generalises instead of citing the readings it was handed. Labelled as
+    # measured data, it is usable evidence.
+    env_block = (
+        f"\n=== LOCAL ENVIRONMENT (measured, not patient-reported) ===\n"
+        f"{environmental_context}\n"
+        if environmental_context else ""
+    )
 
     user_prompt = f"""
 USER QUESTION: {query}
-{media_block}{demo_block}
+{media_block}{demo_block}{env_block}
 === STRUCTURED CLINICAL MEMORY ===
 {memory_context}
 

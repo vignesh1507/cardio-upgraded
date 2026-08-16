@@ -22,6 +22,17 @@ class QueryConfig:
 # ---------------------------------------------------------------------------
 # Registry — one config object per query type
 # ---------------------------------------------------------------------------
+# priority_entity_types is matched EXACTLY against the `type` prefix of a corpus
+# entity ("disease: angina" -> "disease"), see
+# graphrag/processors/entity_processor.py.
+#
+# Left at the general-medicine defaults on purpose. The cardiology corpus
+# (`enervara-specialists`, namespace `cardiology`) stores entities UNTYPED —
+# bare names like "angina", "troponin", "atorvastatin" — so there is no type
+# vocabulary to bias towards and any value here is a no-op. Sampled 1 241 entity
+# mentions across 4 representative queries: 1 241 carried no type prefix.
+# Revisit only if the corpus is re-ingested with typed entities.
+
 QUERY_CONFIGS: dict[QueryType, QueryConfig] = {
 
     QueryType.SYMPTOM_QUERY: QueryConfig(

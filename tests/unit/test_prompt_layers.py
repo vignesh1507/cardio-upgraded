@@ -21,6 +21,7 @@ from __future__ import annotations
 import pytest
 
 from app.services.orchestration.prompt_layers import (
+    layer_exposure_history,
     _INTENT_BLOCK_PLANS,
     compose_system_prompt,
     layer_block_plan,
@@ -44,11 +45,14 @@ from graphrag.schemas.blocks import BLOCK_TYPES
 def test_core_identity_experienced_clinician_persona():
     out = layer_core_identity()
     lo = out.lower()
-    # General-medicine physician, NOT a single specialty.
-    assert "general" in lo and ("physician" in lo or "medicine" in lo)
-    assert "gastroenterology clinician" not in lo
-    # Breadth across body systems (not GI-locked).
-    assert "respiratory" in lo or "cardiac" in lo or "neurological" in lo
+    # Cardiology specialist, explicitly scoped to the heart.
+    assert "cardiologist" in lo
+    assert "general (internal) medicine" not in lo
+    # Scope is stated in terms of the cardiovascular system.
+    assert "heart" in lo and "circulation" in lo
+    assert "angina" in lo and "heart failure" in lo
+    # Must hand off rather than reason past its specialty.
+    assert "specialist" in lo
     assert "thoughtful" in lo or "doctor in clinic" in lo
     # Probabilistic clinical reasoning chain is the ethos.
     assert "probabilistic" in lo
@@ -499,7 +503,7 @@ def test_compose_joins_all_layers_for_substantive_with_name_critical():
         has_name=True,
     )
     # Markers from every non-empty layer must appear in the composed prompt.
-    assert "experienced physician practising general" in out       # L1
+    assert "experienced consultant cardiologist" in out           # L1
     assert "SAFETY & EVIDENCE" in out                              # L2
     assert "⚠️ CRITICAL" in out and "Hey Aarav" in out             # L3
     assert "MEMORY & CONTEXT REUSE" in out                         # L4
@@ -565,7 +569,7 @@ def test_compose_no_blank_line_runs():
 def test_compose_defaults_safe():
     # No kwargs other than query_type — defaults risk=none, has_name=False, prose.
     out = compose_system_prompt(query_type="symptom_query")
-    assert "experienced physician practising general" in out
+    assert "experienced consultant cardiologist" in out
     assert "RESPONSE FORMAT" in out
     assert "⚠️" not in out
     assert "Hey Aarav" not in out
@@ -586,6 +590,19 @@ def test_compose_typical_path_fits_token_budget():
     full consultation-flow spec (working assessment, convergence/completion,
     info-gain questioning, educational answer-first). If this keeps climbing,
     de-duplicate Layers 6 and 7 rather than lifting the cap again.
+
+    The cardiology re-skin deliberately held this line: the cardio persona was
+    written to roughly the same length as the general-medicine one it replaced,
+    so a specialty swap costs no extra budget.
+
+    Raised 7000 -> 8600 when EXPOSURE AND RISK-FACTOR HISTORY was added. That is
+    a NEW layer carrying content the service did not have — tobacco (including
+    smokeless forms), indoor biomass smoke, the heat-plus-cardiac-drug
+    interaction, and altitude/immobility travel risk — not growth in an existing
+    one. Smoking had been captured nowhere, and live testing showed the service
+    taking a symptomatic angina history without ever asking about it. The
+    de-duplication lever on Layers 6 and 7 is still unused and remains the right
+    move before any further increase.
     """
     out = compose_system_prompt(
         query_type="symptom_query",
@@ -593,7 +610,82 @@ def test_compose_typical_path_fits_token_budget():
         has_name=False,
     )
     chars = len(out)
-    assert chars <= 7000, (
+    assert chars <= 8600, (
         f"Composed prompt is {chars} chars (~{chars // 4} tokens); "
         f"tighten layer text or re-evaluate budget."
     )
+
+
+# ---------------------------------------------------------------------------
+# Exposure / risk-factor layer (cardiology)
+# ---------------------------------------------------------------------------
+
+
+class TestExposureHistoryLayer:
+    """
+    Smoking was invisible to this service: absent from the regex vocabulary, the
+    analyzer hints and every prompt layer. Live testing confirmed it asked about
+    smoking on explicit risk questions but NOT on a symptomatic exertional-angina
+    case — backwards, since smoking is a pre-test probability modifier.
+    """
+
+    @pytest.mark.parametrize("intent", [
+        "symptom_query", "diagnosis_query", "followup_query",
+        "risk_assessment", "prevention_query",
+    ])
+    def test_emitted_for_history_taking_intents(self, intent):
+        assert "EXPOSURE AND RISK-FACTOR HISTORY" in layer_exposure_history(
+            query_type=intent)
+
+    @pytest.mark.parametrize("intent", [
+        "condition_explanation", "lab_interpretation", "greeting", "",
+    ])
+    def test_omitted_where_a_review_is_noise(self, intent):
+        assert layer_exposure_history(query_type=intent) == ""
+
+    def test_denying_smoking_does_not_close_the_smokeless_question(self):
+        """
+        Live failure: the model asked the compound question ("cigarettes,
+        bidis, hookah, or smokeless tobacco like gutkha or khaini?"), the
+        patient answered "no i don't smoke", and it replied "thank you for
+        letting me know you don't smoke" and moved on. Chewing is not smoking,
+        and daily chewers routinely answer no to a smoking question.
+        """
+        t = layer_exposure_history(query_type="symptom_query").lower()
+        assert "does not" in t and "answer that second question" in t
+        assert "chewing is not smoking" in t
+
+    def test_asks_about_smokeless_tobacco_separately(self):
+        """A patient who denies "smoking" may chew daily — very common here."""
+        t = layer_exposure_history(query_type="symptom_query").lower()
+        for form in ("gutkha", "khaini", "zarda", "paan masala", "bidis", "hookah"):
+            assert form in t, f"{form} missing"
+        assert "separately" in t
+
+    def test_covers_indoor_biomass_invisible_to_air_quality(self):
+        t = layer_exposure_history(query_type="symptom_query").lower()
+        assert "chulha" in t
+        assert "no reading in [local conditions] can see it" in t
+
+    def test_heat_drug_interaction_is_named_by_drug_class(self):
+        t = layer_exposure_history(query_type="symptom_query").lower()
+        for drug in ("diuretics", "beta blockers", "ace inhibitors", "arbs"):
+            assert drug in t, f"{drug} missing from the heat interaction"
+
+    def test_travel_covers_both_altitude_and_immobility(self):
+        t = layer_exposure_history(query_type="symptom_query").lower()
+        assert "altitude" in t and "kedarnath" in t
+        assert "dvt" in t and "pe" in t.replace("pe presenting", "pe ")
+
+    def test_keeps_the_over_routing_guard(self):
+        """Environment must be ignored when it is not mechanistically relevant."""
+        t = layer_exposure_history(query_type="symptom_query").lower()
+        assert "ignore them entirely" in t
+
+    def test_reaches_the_composed_prompt(self):
+        assert "EXPOSURE AND RISK-FACTOR HISTORY" in compose_system_prompt(
+            query_type="symptom_query", risk_level="none")
+
+    def test_absent_from_composed_prompt_for_education(self):
+        assert "EXPOSURE AND RISK-FACTOR HISTORY" not in compose_system_prompt(
+            query_type="condition_explanation", risk_level="none")

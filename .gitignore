@@ -44,6 +44,12 @@ htmlcov/
 .env
 .env.local
 .env.*.local
+# Any .env variant — backups, swaps, per-stage copies. In the sibling
+# dermatology repo a .env.bak holding six live credentials was one
+# `git add -A` away from being published.
+.env.*
+!.env.example
+
 
 # --------------------------------------------------------------------------
 # Runtime artifacts

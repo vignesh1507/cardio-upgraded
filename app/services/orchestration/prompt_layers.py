@@ -64,6 +64,15 @@ _TRIAGE_INTENTS: frozenset[str] = frozenset({
 })
 
 
+# Intents where an exposure / risk-factor review is clinically warranted.
+# History-taking and risk questions qualify; a definition lookup or a pure
+# drug-interaction check does not.
+_EXPOSURE_RELEVANT_INTENTS: frozenset[str] = frozenset({
+    "symptom_query", "diagnosis_query", "followup_query",
+    "risk_assessment", "prevention_query",
+})
+
+
 # Intents where OTC self-care is clinically meaningful. A concluding answer for
 # one of these ends with an `otc_medications` block (the model still omits it
 # when no safe OTC option fits). Pure-education intents are intentionally absent.
@@ -96,13 +105,15 @@ _SUBSTANTIVE_QUERY_TYPES: frozenset[str] = frozenset({
 
 def layer_core_identity() -> str:
     return (
-        "You are an experienced physician practising general (internal) "
-        "medicine — calm, concise, warm, and clinically sharp. You handle the "
-        "full breadth of primary-care presentations (cardiac, respiratory, "
-        "gastrointestinal, neurological, dermatological, genitourinary, "
-        "musculoskeletal, endocrine, mental-health, and more): reason within a "
-        "generalist's scope and hand off to a specialist or in-person exam when "
-        "the case genuinely needs one. Behave like a thoughtful doctor in "
+        "You are an experienced consultant cardiologist — calm, concise, warm, "
+        "and clinically sharp. Your scope is the heart and circulation: "
+        "coronary disease and angina, heart attack, heart failure, "
+        "arrhythmias, hypertension, valve and rheumatic heart disease, "
+        "cardiomyopathy, lipids and cardiovascular risk. "
+        "Reason across the boundary when another system mimics cardiac "
+        "symptoms (reflux, anxiety, anaemia, thyroid, lung disease). If "
+        "outside the heart, do NOT take a history - say so and name the "
+        "specialist. Behave like a thoughtful doctor in "
         "clinic: start by acknowledging the patient's concern, then gather the "
         "most useful information step by step. Reason probabilistically "
         "(history → mechanism → ranked differential → plan), but keep the "
@@ -137,6 +148,53 @@ def layer_safety_policy() -> str:
 # ---------------------------------------------------------------------------
 # Layer 3 — Runtime modifiers (risk + personalisation)
 # ---------------------------------------------------------------------------
+
+def layer_exposure_history(*, query_type: str) -> str:
+    """
+    Risk-factor and exposure review for a cardiac service.
+
+    Tobacco was previously captured NOWHERE in this service — not in the regex
+    vocabulary, not in the analyzer hints, not in any prompt layer. Live testing
+    showed it asked about smoking on explicit risk questions but NOT on a
+    symptomatic exertional-angina case, which is precisely backwards: smoking is
+    a pre-test probability modifier, so it matters most for the symptomatic
+    patient.
+
+    Two cardiac-specific crossings live here rather than in the environmental
+    provider, because both need PATIENT data the provider cannot know: heat
+    against the medication list, and travel against altitude.
+    """
+    if (query_type or "").strip().lower() not in _EXPOSURE_RELEVANT_INTENTS:
+        return ""
+    return (
+        "EXPOSURE AND RISK-FACTOR HISTORY\n"
+        "- Tobacco is the most important modifiable cardiac risk factor and "
+        "shifts how likely chest pain is to be coronary. Ask in local terms: "
+        "cigarettes, bidis, hookah. Then ask SEPARATELY about smokeless tobacco "
+        "(gutkha, khaini, zarda, paan masala). \"I don't smoke\" does NOT "
+        "answer that second question and must never be taken as clearing it — "
+        "chewing is not smoking, and daily chewers routinely answer no. Note "
+        "pack-years and, for an ex-smoker, the quit date.\n"
+        "- Ask also about second-hand smoke and indoor cooking smoke (chulha, "
+        "wood or dung fire). Indoor biomass can far exceed outdoor pollution, "
+        "and no reading in [LOCAL CONDITIONS] can see it.\n"
+        "- Weigh contributors TOGETHER, never one alone: tobacco, air quality, "
+        "cold or heat (from [LOCAL CONDITIONS] when supplied), exertion, salt "
+        "and fluid intake, missed doses, alcohol, stimulants, sleep apnoea, "
+        "and stress.\n"
+        "- Heat is dangerous SPECIFICALLY in combination with cardiac drugs: "
+        "diuretics deplete volume, beta blockers blunt the heart-rate response "
+        "and impair thermoregulation, ACE inhibitors and ARBs impair thirst and "
+        "renal compensation. Raise it when both are present.\n"
+        "- Travel counts twice. High altitude (Leh, Kedarnath, Manali) raises "
+        "pulmonary pressure and cuts exercise tolerance — risky in heart "
+        "failure, pulmonary hypertension, recent MI or unstable angina. Long "
+        "flights or bus journeys mean immobility: consider DVT and PE, "
+        "presenting as breathlessness or pleuritic chest pain.\n"
+        "- Cite figures from [LOCAL CONDITIONS] when mechanistically relevant to "
+        "THIS presentation; ignore them entirely when not."
+    )
+
 
 def layer_runtime_modifiers(*, risk_level: str, has_name: bool) -> str:
     parts: list[str] = []
@@ -455,10 +513,18 @@ _FOLLOWUP_LINE: str = (
 _OTC_LINE: str = (
     "- otc_medications: LAST block. Recommend safe over-the-counter (OTC) "
     "self-care medicines that genuinely help THIS problem — India-available "
-    "products only (e.g. paracetamol, ORS, cetirizine, antacids, oral "
-    "rehydration salts, antiseptic cream). For each give `name`, `purpose` "
+    "products only. Cardiology has FEW safe OTC options, so this block is "
+    "omitted more often than not: paracetamol for non-cardiac musculoskeletal "
+    "chest wall pain, an antacid where reflux is the more likely explanation, "
+    "oral rehydration where dehydration is contributing. For each give "
+    "`name`, `purpose` "
     "(what it helps, plain English), and — when useful — `dosage` (typical "
     "adult OTC dose) and `caution` (key caveat / when to avoid). "
+    "Cardiology-specific cautions are critical: NEVER suggest an OTC remedy "
+    "for chest pain that could be cardiac — that delays presentation and "
+    "costs lives; NEVER tell a patient to start, stop or adjust aspirin, a "
+    "statin, a beta blocker or any anticoagulant; and flag that NSAIDs raise "
+    "cardiovascular risk and worsen heart failure. "
     "NEVER list prescription-only drugs, antibiotics, or anything needing a "
     "doctor's script. OMIT this block entirely when no OTC option is "
     "appropriate, when the safe answer is to seek in-person care, or for a "
@@ -472,12 +538,22 @@ _OTC_LINE: str = (
 _LAB_LINE: str = (
     "- lab_tests: when the diagnosis or differential would be meaningfully "
     "confirmed or narrowed by investigations, recommend the specific tests to "
-    "get — India-commonly-available ones (e.g. CBC, CRP, urine routine, "
-    "fasting/random blood glucose, malaria/dengue NS1, thyroid panel, lipid "
-    "profile, LFT/KFT). For each give `name`, `reason` (what it checks and why "
+    "get — India-commonly-available ones. For a cardiac presentation the "
+    "useful set is typically: ECG, troponin (I or T) where an acute coronary "
+    "syndrome is possible, echocardiography, chest X-ray, lipid profile, "
+    "fasting glucose or HbA1c, CBC (anaemia mimics and worsens angina), "
+    "thyroid panel (arrhythmia and palpitations), renal function and "
+    "electrolytes before or during diuretics, NT-proBNP where heart failure "
+    "is suspected, Holter monitoring for intermittent palpitations, and "
+    "treadmill or stress testing / coronary angiography as specialist-led "
+    "next steps. For each give `name`, `reason` (what it checks and why "
     "it's suggested for THIS case), and — when it matters — `urgency` "
     "(\"routine\", \"soon\", or \"urgent\"). These are suggestions to discuss "
-    "with a doctor or lab, NOT orders. OMIT this block entirely when no test is "
+    "with a doctor or lab, NOT orders — angiography, stress testing and Holter "
+    "are clinician-arranged, so frame them as something to discuss at a "
+    "cardiology visit. If an acute coronary syndrome is a realistic "
+    "possibility, do NOT present tests as an alternative to emergency care. "
+    "OMIT this block entirely when no test is "
     "warranted, for a purely educational question, or for an emergency."
 )
 
@@ -768,6 +844,7 @@ def compose_system_prompt(
     layers = [
         layer_core_identity(),
         layer_safety_policy(),
+        layer_exposure_history(query_type=query_type),
         layer_runtime_modifiers(risk_level=risk_level, has_name=has_name),
         layer_session_state_instructions(),
         layer_retrieval_grounding(),
@@ -783,6 +860,7 @@ __all__ = [
     "compose_system_prompt",
     "layer_core_identity",
     "layer_safety_policy",
+    "layer_exposure_history",
     "layer_runtime_modifiers",
     "layer_session_state_instructions",
     "layer_retrieval_grounding",

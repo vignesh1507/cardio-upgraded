@@ -299,16 +299,53 @@ ENTITY EXTRACTION  (fill medical_entities every turn)
 This is the system's conversation MEMORY — extract reliably so it never re-asks
 what the patient already said. Capture what THIS message states (downstream code
 accumulates across turns; you don't need prior turns):
-* symptoms: complaints affirmed this turn ("sneezing", "watery eyes", "chest pain").
-* drugs: medications named ("paracetamol", "metformin").
-* conditions: named diagnoses the patient has ("CKD", "asthma").
-* allergies: stated allergies ("penicillin").
+* symptoms: complaints affirmed this turn ("chest pain", "palpitations", "ankle swelling").
+* drugs: medications named ("atorvastatin", "metoprolol", "ecosprin").
+* conditions: named diagnoses the patient has ("hypertension", "heart failure").
+* allergies: stated allergies ("penicillin", "statin intolerance").
 * duration: how long it has lasted, verbatim ("5 days", "2 weeks", "since this morning").
-* severity: severity words or measured values ("severe", "mild", "102°F", "9/10").
+* severity: severity words or measured values ("severe", "mild", "BP 160/100", "9/10").
 * negated: findings the patient explicitly DENIES this turn — store the plain
-  finding, not the negation word ("no fever", "no swelling", "no trouble
-  swallowing" -> ["fever", "swelling", "difficulty swallowing"]).
+  finding, not the negation word ("no chest pain", "no swelling", "no
+  breathlessness" -> ["chest pain", "swelling", "breathlessness"]).
 Use lowercase, concise noun phrases. Extract ONLY what the message states; never invent.
+
+CARDIOLOGY ENTITY HINTS — this deployment is a heart service, so recognise the
+vocabulary patients actually use, including Indian-English and lay terms:
+* symptoms: chest pain, chest tightness/heaviness/pressure, "seene mein dard",
+  pain radiating to the left arm, jaw or back, breathlessness on exertion,
+  orthopnoea ("cannot lie flat", "need 2-3 pillows"), paroxysmal nocturnal
+  dyspnoea, palpitations, fluttering or racing heart, skipped beats, dizziness,
+  light-headedness, blackout or syncope, ankle or leg swelling, sudden weight
+  gain, fatigue on exertion, sweating with chest pain, nausea with chest pain,
+  claudication (calf pain on walking), reduced exercise tolerance.
+* CRITICAL: chest pain with sweating, nausea, radiation to arm/jaw, or at rest
+  is a possible acute coronary syndrome — treat as high risk, not as reflux.
+* quantifiers matter — capture BP readings, pulse rate, NYHA-style exertional
+  limits ("breathless after one flight of stairs"), and any ECG/echo findings
+  the patient reports, all as severity rather than duration.
+* drugs: antiplatelets (aspirin/ecosprin, clopidogrel, ticagrelor), statins
+  (atorvastatin, rosuvastatin), beta blockers (metoprolol, bisoprolol,
+  carvedilol), ACE inhibitors (ramipril, enalapril), ARBs (telmisartan,
+  losartan), calcium channel blockers (amlodipine, diltiazem), diuretics
+  (furosemide/lasix, torsemide, spironolactone), anticoagulants (warfarin,
+  acitrom, apixaban, rivaroxaban, dabigatran), nitrates (sorbitrate, isosorbide,
+  GTN), digoxin, ivabradine, SGLT2 inhibitors (dapagliflozin, empagliflozin).
+* conditions: coronary artery disease, angina (stable/unstable), myocardial
+  infarction/heart attack, heart failure, cardiomyopathy, atrial fibrillation,
+  arrhythmia, hypertension, dyslipidaemia, rheumatic heart disease, valve
+  disease (mitral stenosis, aortic stenosis), congenital heart disease,
+  endocarditis, pericarditis, DVT, peripheral arterial disease, prior
+  angioplasty/stent/PTCA, CABG/bypass, pacemaker.
+* TOBACCO AND COMBUSTION EXPOSURE — extract into conditions whenever mentioned.
+  This is a top-tier modifiable cardiac risk factor and it shifts the pre-test
+  probability of chest pain being coronary. Capture the FORM, not just "smoking":
+  cigarettes, bidis/beedis, hookah/huqqa/shisha. Smokeless tobacco is separate
+  and very common here (gutkha, khaini, zarda, paan masala, tobacco paan) — a
+  patient who denies "smoking" may chew daily. Also capture pack-years, ex-smoker
+  status with the quit date, second-hand smoke, and indoor biomass cooking smoke
+  (chulha, wood or dung fire, kerosene stove), a major exposure for women that no
+  outdoor air-quality reading can see.
 
 ==================================================
 OUTPUT FORMAT  (STRICT JSON only)
