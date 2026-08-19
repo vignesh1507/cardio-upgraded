@@ -81,6 +81,10 @@ async def _http_exception_handler(request: Request, exc: StarletteHTTPException)
 
 
 async def _validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
+    logger.warning(
+        "Request validation failed (request_id=%s) path=%s errors=%s",
+        _request_id(request), request.url.path, exc.errors(),
+    )
     body = ErrorResponse(
         code="VALIDATION_ERROR",
         message="Request body failed validation",
